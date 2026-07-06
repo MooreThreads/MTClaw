@@ -53,6 +53,7 @@ flowchart TB
 | Accuracy | Strict mode preserves **100.0% Pass@1** while still delivering a **4.99x speedup**. |
 | Pluggable architecture | Builtin tools, wrapper scripts, the routing model, completion check, and upstream LLM can all be replaced or combined independently. |
 | OpenAI-compatible | Clients only need to configure `base_url`; no calling-pattern rewrite required. |
+| OpenClaw tool delegation (default on) | Tool calls are returned as `assistant.tool_calls` and executed on the OpenClaw side via the [fr-tools plugin](docs/openclaw-tool-delegation.md), persisting real tool history so upstream models stop hallucinating fake completions or nonexistent tools. |
 
 The benchmark in this repository is a **system-control vertical** example. It shows the latency and success-rate gains after adding tools for a high-frequency domain; you can use the same pattern to accelerate your own vertical domain.
 

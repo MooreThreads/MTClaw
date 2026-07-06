@@ -53,6 +53,7 @@ flowchart TB
 | 准确率保持 | strict 模式保持 **100.0% Pass@1**，同时仍有 **4.99x 加速**。 |
 | 可插拔架构 | builtin tools、wrapper 脚本、路由模型、completion check、上游 LLM 都可独立替换或组合。 |
 | OpenAI-compatible | 客户端只需要配置 `base_url`，不必重写调用方式。 |
+| OpenClaw 工具委派（默认开启） | 工具调用以 `assistant.tool_calls` 返回 OpenClaw 侧，由 [fr-tools 插件](docs/openclaw-tool-delegation.md)执行并落库真实工具历史，上游模型不再幻觉「假成功」或调用不存在的工具。 |
 
 当前仓库提供的 benchmark 是 **系统控制垂类** 示例，用来展示“为高频领域新增工具后”的速度与准确率收益；你可以按同样方式为自己的垂直领域添加工具。
 
