@@ -33,8 +33,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 try:
+    from . import media_lifecycle
     from .builtin_tools import execute_builtin_tool, get_builtin_tools, is_builtin_tool
 except ImportError:  # pragma: no cover - direct script execution fallback
+    import media_lifecycle
     from builtin_tools import execute_builtin_tool, get_builtin_tools, is_builtin_tool
 
 
@@ -158,12 +160,37 @@ class AppConfig:
     routing_timeout_s: float = 10.0
     delegate_to_openclaw: bool = True
     delegate_tools: list[str] | None = None
+    media_lifecycle_enabled: bool = False
+    media_lifecycle_tool: str = "media_player"
+    media_lifecycle_basic_functions_file: str | None = None
+    media_lifecycle_full_functions_file: str | None = None
+    media_lifecycle_full_forced_controls: bool = False
+    media_lifecycle_basic_passthrough: bool = True
+    media_lifecycle_prefill_timeout_s: float = 5.0
 
     @property
     def functions_path(self) -> Path:
         """Return the resolved functions file path."""
 
         path = Path(self.functions_file)
+        return path if path.is_absolute() else self.root_dir / path
+
+    @property
+    def media_lifecycle_basic_functions_path(self) -> Path | None:
+        """Return the resolved media lifecycle basic functions path."""
+
+        if not self.media_lifecycle_basic_functions_file:
+            return None
+        path = Path(self.media_lifecycle_basic_functions_file)
+        return path if path.is_absolute() else self.root_dir / path
+
+    @property
+    def media_lifecycle_full_functions_path(self) -> Path | None:
+        """Return the resolved media lifecycle full functions path."""
+
+        if not self.media_lifecycle_full_functions_file:
+            return None
+        path = Path(self.media_lifecycle_full_functions_file)
         return path if path.is_absolute() else self.root_dir / path
 
     @property
@@ -181,6 +208,8 @@ class AppStateData:
     config_path: Path
     config: AppConfig | None = None
     tools: list[dict[str, Any]] | None = None
+    tools_basic: list[dict[str, Any]] | None = None
+    tools_full: list[dict[str, Any]] | None = None
     logger: logging.Logger | None = None
     http_client: httpx.AsyncClient | None = None
     warmup_ok: bool = False
@@ -390,6 +419,27 @@ def substitute_env_vars(value: Any) -> Any:
     return value
 
 
+def _read_enabled_object(value: Any, *, default: bool = False) -> bool:
+    """Read a bool or {"enabled": bool} config value."""
+
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, dict):
+        return bool(value.get("enabled", default))
+    raise RuntimeError("expected bool or object with enabled")
+
+
+def _media_lifecycle_basic_passthrough_enabled() -> bool:
+    config = STATE.config
+    return bool(
+        config
+        and config.media_lifecycle_enabled
+        and config.media_lifecycle_basic_passthrough
+    )
+
+
 def setup_logging(root_dir: Path, debug_logging: bool = False) -> logging.Logger:
     """Configure rotating file and stderr logging."""
     global _LAST_DEBUG_SESSION_KEY
@@ -499,6 +549,28 @@ def load_config(config_path: Path) -> AppConfig:
             raise RuntimeError(
                 f"invalid delegate_tools_to_openclaw in {config_path}"
             )
+
+        media_cfg_raw = data.get("media_lifecycle", {"enabled": False})
+        try:
+            media_lifecycle_enabled = _read_enabled_object(media_cfg_raw, default=False)
+        except RuntimeError as exc:
+            raise RuntimeError(f"invalid media_lifecycle in {config_path}") from exc
+        media_cfg = media_cfg_raw if isinstance(media_cfg_raw, dict) else {}
+        media_lifecycle_tool = str(media_cfg.get("tool") or "media_player").strip() or "media_player"
+        media_lifecycle_basic_functions_file = media_cfg.get("basic_functions_file")
+        media_lifecycle_full_functions_file = media_cfg.get("full_functions_file")
+        media_lifecycle_full_forced_controls = bool(
+            media_cfg.get(
+                "full_forced_controls",
+                media_cfg.get("forced_controls", False),
+            )
+        )
+        media_lifecycle_basic_passthrough = _read_enabled_object(
+            media_cfg.get("basic_passthrough"),
+            default=True,
+        )
+        media_lifecycle_prefill_timeout_s = float(media_cfg.get("prefill_timeout_s", 5.0))
+
         return AppConfig(
             listen_host=data["listen_host"],
             listen_port=int(data["listen_port"]),
@@ -533,6 +605,13 @@ def load_config(config_path: Path) -> AppConfig:
             routing_timeout_s=float(data.get("routing_timeout_s", 10.0)),
             delegate_to_openclaw=delegate_to_openclaw,
             delegate_tools=delegate_tools,
+            media_lifecycle_enabled=media_lifecycle_enabled,
+            media_lifecycle_tool=media_lifecycle_tool,
+            media_lifecycle_basic_functions_file=media_lifecycle_basic_functions_file,
+            media_lifecycle_full_functions_file=media_lifecycle_full_functions_file,
+            media_lifecycle_full_forced_controls=media_lifecycle_full_forced_controls,
+            media_lifecycle_basic_passthrough=media_lifecycle_basic_passthrough,
+            media_lifecycle_prefill_timeout_s=media_lifecycle_prefill_timeout_s,
         )
     except KeyError as exc:
         raise RuntimeError(f"missing config key: {exc.args[0]}") from exc
@@ -540,7 +619,7 @@ def load_config(config_path: Path) -> AppConfig:
         raise RuntimeError(f"invalid config structure in {config_path}: {exc}") from exc
 
 
-def load_tools(functions_path: Path) -> list[dict[str, Any]]:
+def load_tools(functions_path: Path, *, include_builtin: bool = True) -> list[dict[str, Any]]:
     """Load JSONL functions and convert them to OpenAI tools format."""
 
     if not functions_path.exists():
@@ -567,17 +646,18 @@ def load_tools(functions_path: Path) -> list[dict[str, Any]]:
     except OSError as exc:
         raise RuntimeError(f"failed reading functions file: {functions_path}") from exc
 
-    seen_names = {
-        tool.get("function", {}).get("name")
-        for tool in tools
-        if isinstance(tool.get("function"), dict)
-    }
-    for builtin_tool in get_builtin_tools():
-        builtin_name = builtin_tool["function"].get("name")
-        if builtin_name in seen_names:
-            continue
-        tools.append(builtin_tool)
-        seen_names.add(builtin_name)
+    if include_builtin:
+        seen_names = {
+            tool.get("function", {}).get("name")
+            for tool in tools
+            if isinstance(tool.get("function"), dict)
+        }
+        for builtin_tool in get_builtin_tools():
+            builtin_name = builtin_tool["function"].get("name")
+            if builtin_name in seen_names:
+                continue
+            tools.append(builtin_tool)
+            seen_names.add(builtin_name)
 
     return tools
 
@@ -933,7 +1013,11 @@ async def qwen_health_check() -> bool:
         return False
 
 
-async def call_qwen(messages: list[dict[str, Any]]) -> dict[str, Any]:
+async def call_qwen(
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Send a non-streaming chat completion request to the local Qwen endpoint.
 
     Retries once on timeout with a small random jitter to ride out brief
@@ -941,13 +1025,14 @@ async def call_qwen(messages: list[dict[str, Any]]) -> dict[str, Any]:
     exhausted the timeout propagates so the caller can fall back to upstream.
     """
 
-    if STATE.http_client is None or STATE.config is None or STATE.tools is None:
+    active_tools = tools if tools is not None else STATE.tools
+    if STATE.http_client is None or STATE.config is None or active_tools is None:
         raise RuntimeError("application state is not initialized")
 
     payload = {
         "model": STATE.config.routing.model,
         "messages": messages,
-        "tools": STATE.tools,
+        "tools": active_tools,
         "stream": False,
         "temperature": 0.0,
         "repetition_penalty": 1.2,
@@ -983,10 +1068,16 @@ async def call_qwen(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return response.json()
 
 
-async def warmup_qwen() -> bool:
+async def warmup_qwen(
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    system_prompt: str | None = None,
+    timeout: float | None = None,
+) -> bool:
     """Warm the Qwen KV cache with a deterministic one-token request."""
 
-    if STATE.http_client is None or STATE.config is None or STATE.tools is None:
+    active_tools = tools if tools is not None else STATE.tools
+    if STATE.http_client is None or STATE.config is None or active_tools is None:
         return False
 
     headers = {
@@ -996,10 +1087,10 @@ async def warmup_qwen() -> bool:
     payload = {
         "model": STATE.config.routing.model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt or SYSTEM_PROMPT},
             {"role": "user", "content": "hello"},
         ],
-        "tools": STATE.tools,
+        "tools": active_tools,
         "stream": False,
         "max_tokens": 1,
         "temperature": 0.0,
@@ -1013,7 +1104,7 @@ async def warmup_qwen() -> bool:
             f"{STATE.config.routing.base_url.rstrip('/')}/chat/completions",
             json=payload,
             headers=headers,
-            timeout=STATE.config.routing_timeout_s,
+            timeout=timeout if timeout is not None else STATE.config.routing_timeout_s,
         )
         response.raise_for_status()
         return True
@@ -1038,8 +1129,7 @@ async def execute_tool(function_name: str, arguments_json: str) -> dict[str, Any
         return {"error": f"invalid function name: {function_name}"}
 
     if is_builtin_tool(function_name):
-        return await asyncio.to_thread(
-            execute_builtin_tool,
+        return execute_builtin_tool(
             function_name,
             arguments_json,
             STATE.config.tool_exec_timeout_s,
@@ -1058,11 +1148,8 @@ async def execute_tool(function_name: str, arguments_json: str) -> dict[str, Any
     if STATE.config.tools_base_dir:
         env["FR_TOOLS_BASE_DIR"] = STATE.config.tools_base_dir
 
-    # subprocess.run inside a worker thread keeps the event loop free and,
-    # unlike asyncio.create_subprocess_exec, also works when the loop runs in a
-    # non-main thread (e.g. under Starlette's TestClient).
-    def _run_script() -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+    try:
+        completed = subprocess.run(
             ["bash", str(script_path)],
             input=arguments_json,
             text=True,
@@ -1070,12 +1157,10 @@ async def execute_tool(function_name: str, arguments_json: str) -> dict[str, Any
             timeout=STATE.config.tool_exec_timeout_s,
             env=env,
         )
-
-    try:
-        completed = await asyncio.to_thread(_run_script)
     except subprocess.TimeoutExpired:
         return {"error": "execution timeout"}
 
+    returncode = completed.returncode
     stderr_text = completed.stderr.strip()
     stdout_text = completed.stdout.strip()
 
@@ -1086,17 +1171,17 @@ async def execute_tool(function_name: str, arguments_json: str) -> dict[str, Any
         except json.JSONDecodeError:
             parsed_output = None
 
-    if completed.returncode != 0:
+    if returncode != 0:
         logger = logging.getLogger("function_router")
         logger.warning(
             "tool %s failed (rc=%s) stdout=%r stderr=%r",
-            function_name, completed.returncode, stdout_text[:500], stderr_text[:500],
+            function_name, returncode, stdout_text[:500], stderr_text[:500],
         )
         if isinstance(parsed_output, dict):
             return parsed_output
         return {
             "error": stderr_text or "script execution failed",
-            "returncode": completed.returncode,
+            "returncode": returncode,
             **({"stdout": stdout_text} if stdout_text else {}),
         }
 
@@ -1111,10 +1196,113 @@ async def execute_tool(function_name: str, arguments_json: str) -> dict[str, Any
     return {"result": parsed_output}
 
 
+def _serialize_tool_arguments(arguments: dict[str, Any]) -> str:
+    return json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+
+
+async def _append_forced_tool_call(
+    messages: list[dict[str, Any]],
+    forced_tool_call: ForcedToolCall,
+) -> dict[str, Any]:
+    """Append and execute a deterministic tool call in tool-loop message format."""
+
+    arguments_json = _serialize_tool_arguments(forced_tool_call.arguments)
+    tool_call_ts = now_iso()
+    messages.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": forced_tool_call.tool_call_id,
+                    "type": "function",
+                    "function": {
+                        "name": forced_tool_call.function_name,
+                        "arguments": arguments_json,
+                    },
+                    "timestamp": tool_call_ts,
+                }
+            ],
+        }
+    )
+    _debug_log_messages("QWEN", [messages[-1]])
+    tool_result = await execute_tool(forced_tool_call.function_name, arguments_json)
+    tool_result_ts = now_iso()
+    messages.append(
+        {
+            "role": "tool",
+            "tool_call_id": forced_tool_call.tool_call_id,
+            "name": forced_tool_call.function_name,
+            "content": json.dumps(tool_result, ensure_ascii=False),
+            "timestamp": tool_result_ts,
+        }
+    )
+    _debug_log_messages("QWEN", [messages[-1]])
+    return tool_result
+
+
 def _tool_call_function_name(tool_call: dict[str, Any]) -> str:
     function_meta = tool_call.get("function") or {}
     name = function_meta.get("name")
     return name if isinstance(name, str) else ""
+
+
+def _media_play_locator_allowed(function_name: str, arguments: Any) -> bool:
+    """Return False for a media-tool play call so FR forwards it upstream.
+
+    When the media lifecycle is active, starting new playback must go through
+    OpenClaw/upstream discovery (search -> pick -> play). Function Router only
+    *observes* that a play happened and loads the control tools; it never routes
+    or delegates play itself, even if the routing model emits a plausible
+    path/url/bvid.
+    """
+
+    if STATE.config is None or not STATE.config.media_lifecycle_enabled:
+        return True
+    if function_name != STATE.config.media_lifecycle_tool:
+        return True
+    if isinstance(arguments, str):
+        try:
+            params = json.loads(arguments) if arguments.strip() else {}
+        except json.JSONDecodeError:
+            params = {}
+    elif isinstance(arguments, dict):
+        params = arguments
+    else:
+        params = {}
+    return params.get("action") != "play"
+
+
+def _tool_calls_pass_pre_execution_guards(tool_calls: list[dict[str, Any]]) -> bool:
+    """Return False if any tool call must be forwarded upstream instead of run."""
+
+    for tool_call in tool_calls:
+        function_meta = tool_call.get("function") or {}
+        function_name = function_meta.get("name")
+        if not isinstance(function_name, str):
+            continue
+        if not _media_play_locator_allowed(function_name, function_meta.get("arguments")):
+            if STATE.logger is not None:
+                STATE.logger.warning(
+                    "blocked media_player play locator; forwarding upstream: %s",
+                    function_meta.get("arguments"),
+                )
+            return False
+    return True
+
+
+def _loaded_function_names(tools: list[dict[str, Any]] | None) -> set[str]:
+    names: set[str] = set()
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        function_meta = tool.get("function")
+        if not isinstance(function_meta, dict):
+            continue
+        name = function_meta.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
 
 
 def _normalize_tool_call_for_response(
@@ -1159,16 +1347,9 @@ def _delegated_tool_names() -> set[str]:
     if STATE.config.delegate_tools:
         return set(STATE.config.delegate_tools)
 
-    names: set[str] = set()
-    for tool in STATE.tools or []:
-        if not isinstance(tool, dict):
-            continue
-        function_meta = tool.get("function")
-        if not isinstance(function_meta, dict):
-            continue
-        name = function_meta.get("name")
-        if isinstance(name, str) and name:
-            names.add(name)
+    names = _loaded_function_names(STATE.tools)
+    names.update(_loaded_function_names(STATE.tools_basic))
+    names.update(_loaded_function_names(STATE.tools_full))
     return names
 
 
@@ -1265,6 +1446,15 @@ def _find_delegated_tool_continuation(
 
 
 @dataclass(slots=True)
+class ForcedToolCall:
+    """Deterministic first tool call selected by router-side guards."""
+
+    function_name: str
+    arguments: dict[str, Any]
+    tool_call_id: str
+
+
+@dataclass(slots=True)
 class ToolLoopResult:
     """Result from the Qwen tool selection and execution loop."""
 
@@ -1292,6 +1482,9 @@ async def run_tool_loop(
     user_text: str,
     *,
     history: list[dict[str, Any]] | None = None,
+    forced_tool_call: ForcedToolCall | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    system_prompt: str | None = None,
     delegated_tool_names: set[str] | None = None,
     resume_tool_context: list[dict[str, Any]] | None = None,
 ) -> ToolLoopResult:
@@ -1305,11 +1498,12 @@ async def run_tool_loop(
     turns are prepended before the current user message.
     """
 
-    if STATE.tools is None:
+    active_tools = tools if tools is not None else STATE.tools
+    if active_tools is None:
         raise RuntimeError("tools not loaded")
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt or SYSTEM_PROMPT},
     ]
     if history:
         messages.extend(history)
@@ -1323,6 +1517,7 @@ async def run_tool_loop(
     delegated_tool_names = set(delegated_tool_names or ())
 
     if resume_tool_context:
+        forced_tool_call = None
         messages.extend(dict(message) for message in resume_tool_context)
         last_tool_message = messages[-1] if messages and messages[-1].get("role") == "tool" else None
         if isinstance(last_tool_message, dict):
@@ -1340,9 +1535,48 @@ async def run_tool_loop(
 
     _debug_log_messages("QWEN", messages, offset=current_turn_offset)
 
+    if forced_tool_call is not None:
+        last_function_name = forced_tool_call.function_name
+        used_any_tool = True
+        if forced_tool_call.function_name in delegated_tool_names:
+            tool_call = _normalize_tool_call_for_response(
+                {
+                    "id": forced_tool_call.tool_call_id,
+                    "type": "function",
+                    "function": {
+                        "name": forced_tool_call.function_name,
+                        "arguments": _serialize_tool_arguments(forced_tool_call.arguments),
+                    },
+                },
+                fallback_id=forced_tool_call.tool_call_id,
+            )
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [tool_call],
+                }
+            )
+            _debug_log_messages("QWEN", [messages[-1]])
+            return ToolLoopResult(
+                used_any_tool=True,
+                last_function_name=last_function_name,
+                tool_rounds=1,
+                tool_context=messages[1:],
+                max_rounds_exhausted=False,
+                qwen_reply=None,
+                _loop_messages=messages,
+                llm_calls=llm_calls,
+                delegated_tool_calls=[tool_call],
+            )
+        await _append_forced_tool_call(messages, forced_tool_call)
+
     for round_index in range(1, max_rounds + 1):
         llm_req_ts = now_iso()
-        response_json = await call_qwen(messages)
+        if tools is None:
+            response_json = await call_qwen(messages)
+        else:
+            response_json = await call_qwen(messages, tools=active_tools)
         llm_resp_ts = now_iso()
         llm_calls.append({
             "kind": "qwen_tool_loop",
@@ -1418,6 +1652,21 @@ async def run_tool_loop(
                 tool_context=[],
                 max_rounds_exhausted=False,
                 qwen_reply=content or None,
+                _loop_messages=messages,
+                llm_calls=llm_calls,
+            )
+
+        if not _tool_calls_pass_pre_execution_guards(tool_calls):
+            # A guarded call (media play) must be handled by upstream discovery,
+            # not executed or delegated here. Return as no-tool so the caller
+            # forwards the request upstream; observe_incoming will pick up the
+            # play once it lands in the replayed history.
+            return ToolLoopResult(
+                used_any_tool=False,
+                last_function_name=None,
+                tool_rounds=round_index,
+                tool_context=[],
+                max_rounds_exhausted=False,
                 _loop_messages=messages,
                 llm_calls=llm_calls,
             )
@@ -1914,6 +2163,38 @@ async def proxy_upstream(
     )
 
 
+def _resolve_media_lifecycle_active(mode: str) -> tuple[list[dict[str, Any]] | None, str]:
+    """Return active tools and system prompt for one media lifecycle mode."""
+
+    if mode == "full":
+        tools = STATE.tools_full or STATE.tools
+        suffix = media_lifecycle.full_system_suffix()
+    else:
+        tools = STATE.tools_basic or STATE.tools
+        suffix = media_lifecycle.basic_system_suffix()
+    return tools, f"{SYSTEM_PROMPT}\n\n{suffix}"
+
+
+async def _prefill_media_lifecycle(mode: str) -> None:
+    """Warm the routing model for a media lifecycle mode without failing a request."""
+
+    cfg = STATE.config
+    if cfg is None:
+        return
+    tools, system_prompt = _resolve_media_lifecycle_active(mode)
+    if tools is None:
+        return
+    try:
+        await warmup_qwen(
+            tools=tools,
+            system_prompt=system_prompt,
+            timeout=cfg.media_lifecycle_prefill_timeout_s,
+        )
+    except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError) as exc:
+        if STATE.logger is not None:
+            STATE.logger.warning("media lifecycle prefill failed (mode=%s): %s", mode, exc)
+
+
 def log_request(
     *,
     user_message: str | None,
@@ -2040,7 +2321,20 @@ async def startup_event() -> None:
     logger = setup_logging(config.root_dir, debug_logging=config.debug_logging)
     STATE.logger = logger
     STATE.config = config
+    media_lifecycle.configure(tool=config.media_lifecycle_tool)
     STATE.tools = load_tools(config.functions_path)
+    STATE.tools_basic = None
+    STATE.tools_full = None
+    if config.media_lifecycle_enabled:
+        basic_path = config.media_lifecycle_basic_functions_path
+        if basic_path is None:
+            raise RuntimeError("media_lifecycle.enabled but basic_functions_file is unset")
+        STATE.tools_basic = load_tools(basic_path, include_builtin=False)
+        full_path = config.media_lifecycle_full_functions_path
+        if full_path is not None:
+            if not full_path.exists():
+                raise RuntimeError(f"media_lifecycle.full_functions_file not found: {full_path}")
+            STATE.tools_full = load_tools(full_path, include_builtin=False)
     try:
         (config.root_dir / "openclaw-tools.json").write_text(
             json.dumps({"tools": STATE.tools}, ensure_ascii=False, indent=2) + "\n",
@@ -2049,10 +2343,21 @@ async def startup_event() -> None:
     except OSError as exc:
         logger.warning("failed to write openclaw tools snapshot: %s", exc)
     STATE.http_client = await build_http_client()
-    STATE.warmup_ok = await warmup_qwen()
+    if config.media_lifecycle_enabled and STATE.tools_basic is not None:
+        basic_tools, basic_system = _resolve_media_lifecycle_active("basic")
+        STATE.warmup_ok = await warmup_qwen(tools=basic_tools, system_prompt=basic_system)
+    else:
+        STATE.warmup_ok = await warmup_qwen()
 
     logger.info("config loaded from %s", config.config_path)
     logger.info("loaded %d tools from %s", len(STATE.tools), config.functions_path)
+    if config.media_lifecycle_enabled:
+        logger.info(
+            "media lifecycle enabled for tool %s (basic=%d, full=%d)",
+            config.media_lifecycle_tool,
+            len(STATE.tools_basic or []),
+            len(STATE.tools_full or STATE.tools or []),
+        )
     logger.info("warmup result: %s", "success" if STATE.warmup_ok else "failure")
 
 
@@ -2186,6 +2491,17 @@ async def chat_completions(request: Request) -> StreamingResponse:
             message_count=len(messages),
             has_stream=original_request.get("stream", False),
         )
+        ml_enabled = bool(STATE.config and STATE.config.media_lifecycle_enabled)
+        media_close_observed = False
+        if ml_enabled:
+            media_lifecycle.configure(tool=STATE.config.media_lifecycle_tool)
+            transition = media_lifecycle.observe_incoming(session_key, messages)
+            media_close_observed = transition.close_observed
+            if transition.close_observed:
+                _clear_saved_context(session_key)
+            if transition.mode_changed:
+                await _prefill_media_lifecycle(media_lifecycle.current_mode(session_key))
+
         delegated_names = _delegated_tool_names()
         parsed_delegated_continuation = _find_delegated_tool_continuation(
             messages,
@@ -2196,6 +2512,8 @@ async def chat_completions(request: Request) -> StreamingResponse:
             _, tool_call_ids = parsed_delegated_continuation
             if _consume_pending_delegated_tool_turn(session_key, tool_call_ids):
                 delegated_continuation = parsed_delegated_continuation
+        if media_close_observed:
+            _clear_pending_delegated_tool_ids(session_key)
         if not user_text:
             if _fr_only_mode():
                 return _build_completion_response(
@@ -2336,6 +2654,49 @@ async def chat_completions(request: Request) -> StreamingResponse:
             )
             return response
 
+        if (
+            _media_lifecycle_basic_passthrough_enabled()
+            and media_lifecycle.current_mode(session_key) == "basic"
+            and delegated_continuation is None
+        ):
+            upstream_timing: dict[str, Any] = {}
+            _user_text_media_basic = user_text
+
+            def _finalize_media_basic() -> None:
+                if upstream_timing:
+                    _record_tool_history(
+                        _user_text_media_basic,
+                        [],
+                        0,
+                        session_key,
+                        llm_calls=[upstream_timing],
+                    )
+
+            response = await proxy_upstream(
+                original_request,
+                session_key=session_key,
+                out_timing=upstream_timing,
+                on_stream_end=_finalize_media_basic,
+            )
+            log_request(
+                user_message=user_text,
+                route="upstream",
+                function_name=None,
+                tool_rounds=0,
+                latency_ms=(time.perf_counter() - started_at) * 1000,
+                status="media_basic_passthrough",
+            )
+            _debug_log(
+                "route_decision",
+                session_key=session_key,
+                route="upstream",
+                status="media_basic_passthrough",
+                function_name=function_name,
+                tool_rounds=tool_rounds,
+                latency_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            )
+            return response
+
         ctx_enabled = bool(
             STATE.config and STATE.config.fr_context_history
         )
@@ -2348,10 +2709,35 @@ async def chat_completions(request: Request) -> StreamingResponse:
                 ctx_enabled, ctx_preserve, len(_get_saved_context(session_key)),
             )
 
+        qwen_user_text = user_text
+        active_tools: list[dict[str, Any]] | None = None
+        active_system: str | None = None
+        forced_tool_call: ForcedToolCall | None = None
+        media_mode: str | None = None
+        if ml_enabled:
+            media_mode = media_lifecycle.current_mode(session_key)
+            active_tools, active_system = _resolve_media_lifecycle_active(media_mode)
+            if (
+                media_mode == "full"
+                and STATE.config
+                and STATE.config.media_lifecycle_full_forced_controls
+                and delegated_continuation is None
+            ):
+                forced_action = media_lifecycle.forced_control_action(user_text)
+                if forced_action is not None:
+                    forced_tool_call = ForcedToolCall(
+                        function_name=STATE.config.media_lifecycle_tool,
+                        arguments={"action": forced_action},
+                        tool_call_id=f"call_media_forced_control_{forced_action}",
+                    )
+
         try:
             result = await run_tool_loop(
-                user_text,
+                qwen_user_text,
                 history=(list(_get_saved_context(session_key)) or None) if ctx_enabled else None,
+                forced_tool_call=forced_tool_call,
+                tools=active_tools,
+                system_prompt=active_system,
                 delegated_tool_names=(delegated_names or None),
                 resume_tool_context=(
                     delegated_continuation[0]
@@ -2361,6 +2747,18 @@ async def chat_completions(request: Request) -> StreamingResponse:
             )
             function_name = result.last_function_name
             tool_rounds = result.tool_rounds
+            if (
+                ml_enabled
+                and delegated_continuation is None
+                and not result.delegated_tool_calls
+            ):
+                transition = media_lifecycle.observe_fr_result(session_key, result)
+                if transition.close_observed:
+                    media_close_observed = True
+                    _clear_saved_context(session_key)
+                    _clear_pending_delegated_tool_ids(session_key)
+                if transition.mode_changed:
+                    await _prefill_media_lifecycle(media_lifecycle.current_mode(session_key))
         except (httpx.HTTPError, RuntimeError, asyncio.TimeoutError) as exc:
             if not ctx_preserve:
                 _clear_saved_context(session_key)
@@ -2420,7 +2818,7 @@ async def chat_completions(request: Request) -> StreamingResponse:
 
         if not result.used_any_tool:
             if _fr_only_mode():
-                if ctx_enabled and result._loop_messages:
+                if ctx_enabled and result._loop_messages and not media_close_observed:
                     _set_saved_context(session_key, result._loop_messages[1:])
                 _record_tool_history(
                     user_text,
@@ -2520,7 +2918,7 @@ async def chat_completions(request: Request) -> StreamingResponse:
                 out_llm_calls=result.llm_calls,
             )
             if task_complete:
-                if ctx_enabled:
+                if ctx_enabled and not media_close_observed:
                     _set_saved_context(session_key, result._loop_messages[1:])
                     if STATE.logger:
                         STATE.logger.info(
@@ -2562,7 +2960,7 @@ async def chat_completions(request: Request) -> StreamingResponse:
                 )
 
         if _fr_only_mode():
-            if ctx_enabled and result._loop_messages:
+            if ctx_enabled and result._loop_messages and not media_close_observed:
                 _set_saved_context(session_key, result._loop_messages[1:])
             if user_text and result.qwen_reply and delegated_continuation is None:
                 _append_pending_upstream_turn(session_key, user_text, result.qwen_reply)

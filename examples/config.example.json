@@ -16,6 +16,17 @@
   "delegate_tools_to_openclaw": {
     "enabled": true
   },
+  "media_lifecycle": {
+    "enabled": true,
+    "tool": "media_player",
+    "basic_functions_file": "functions.media.basic.jsonl",
+    "full_functions_file": "functions.media.full.jsonl",
+    "full_forced_controls": false,
+    "basic_passthrough": {
+      "enabled": true
+    },
+    "prefill_timeout_s": 5.0
+  },
   "routing": {
     "base_url": "https://api.example.com/v1",
     "model": "your-tool-calling-model",

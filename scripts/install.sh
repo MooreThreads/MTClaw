@@ -270,6 +270,14 @@ OPENCLAW_CONFIG=$(prompt_default "  OpenClaw config path" "  OpenClaw 配置路�
 mkdir -p "$TARGET_DIR" "$SCRIPTS_DIR" "$LOGS_DIR"
 cp "$REPO_ROOT/examples/config.example.json" "$CONFIG_PATH"
 cp "$REPO_ROOT/examples/functions.example.jsonl" "$FUNCTIONS_PATH"
+# Media lifecycle basic/full tool sets referenced by config.example.json.
+# The default config enables media_lifecycle, so these must be present at
+# runtime or the server refuses to start.
+for media_functions in functions.media.basic.jsonl functions.media.full.jsonl; do
+  if [ -f "$REPO_ROOT/examples/$media_functions" ]; then
+    cp "$REPO_ROOT/examples/$media_functions" "$TARGET_DIR/$media_functions"
+  fi
+done
 cp "$REPO_ROOT/examples/scripts/"*.sh "$SCRIPTS_DIR/"
 chmod 755 "$SCRIPTS_DIR/"*.sh
 

@@ -11,6 +11,8 @@ from function_router import server
 def restore_state() -> None:
     old_config = server.STATE.config
     old_tools = server.STATE.tools
+    old_tools_basic = server.STATE.tools_basic
+    old_tools_full = server.STATE.tools_full
     old_http_client = server.STATE.http_client
     old_config_path = server.STATE.config_path
     old_saved_contexts = dict(server._QWEN_SAVED_CONTEXTS)
@@ -24,13 +26,19 @@ def restore_state() -> None:
         server._QWEN_SAVED_CONTEXTS.clear()
         server._QWEN_PENDING_UPSTREAM_TURNS.clear()
         server._SESSION_PENDING_DELEGATED_TOOL_IDS.clear()
+        server.media_lifecycle.configure(tool="media_player")
+        server.media_lifecycle.reset_all()
         server.TOOL_HISTORY.clear()
         yield
     finally:
         server.STATE.config = old_config
         server.STATE.tools = old_tools
+        server.STATE.tools_basic = old_tools_basic
+        server.STATE.tools_full = old_tools_full
         server.STATE.http_client = old_http_client
         server.STATE.config_path = old_config_path
+        server.media_lifecycle.configure(tool="media_player")
+        server.media_lifecycle.reset_all()
         server._QWEN_SAVED_CONTEXTS.clear()
         server._QWEN_SAVED_CONTEXTS.update(old_saved_contexts)
         server._QWEN_PENDING_UPSTREAM_TURNS.clear()
@@ -126,6 +134,44 @@ def sse_payloads(text: str) -> list[dict]:
     return payloads
 
 
+def upstream_streaming_completion(content: str, *, out_timing=None, on_stream_end=None):
+    if out_timing is not None:
+        out_timing.update({
+            "kind": "upstream_proxy",
+            "model": "upstream",
+            "request_timestamp": "test-request",
+            "response_timestamp": "test-response",
+        })
+
+    payload = {
+        "id": "upstream-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "upstream",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+    async def body():
+        try:
+            yield json.dumps(payload).encode("utf-8")
+        finally:
+            if out_timing is not None:
+                out_timing["stream_end_timestamp"] = "test-end"
+            if on_stream_end is not None:
+                on_stream_end()
+
+    return server.StreamingResponse(
+        body(),
+        media_type="application/json",
+        headers={"x-function-router-route": "upstream"},
+    )
+
+
 async def asgi_request(method: str, url: str, **kwargs) -> httpx.Response:
     transport = httpx.ASGITransport(app=server.app)
     async with httpx.AsyncClient(
@@ -153,6 +199,89 @@ async def test_run_tool_loop_returns_no_tool_context_when_no_tool_calls(
     assert result.last_function_name is None
     assert result.tool_context == []
     assert result.max_rounds_exhausted is False
+
+
+def _media_play_call() -> dict:
+    return {
+        "choices": [
+            {
+                "message": {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_play",
+                            "type": "function",
+                            "function": {
+                                "name": "media_player",
+                                "arguments": '{"action":"play","path":"/x.mp4"}',
+                            },
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_media_play_blocked_and_forwarded_when_lifecycle_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_config()
+    config.media_lifecycle_enabled = True
+    config.media_lifecycle_tool = "media_player"
+    server.STATE.config = config
+    server.STATE.tools = [{"type": "function", "function": {"name": "media_player"}}]
+
+    executed: list[str] = []
+
+    async def fake_call_qwen(messages, **kwargs):
+        return _media_play_call()
+
+    async def fake_execute_tool(function_name: str, arguments_json: str):
+        executed.append(function_name)
+        return {"ok": True}
+
+    monkeypatch.setattr(server, "call_qwen", fake_call_qwen)
+    monkeypatch.setattr(server, "execute_tool", fake_execute_tool)
+
+    result = await server.run_tool_loop(
+        "播放 /x.mp4", delegated_tool_names={"media_player"}
+    )
+
+    # Play is neither executed locally nor delegated — it forwards upstream.
+    assert result.used_any_tool is False
+    assert result.delegated_tool_calls == []
+    assert executed == []
+
+
+@pytest.mark.asyncio
+async def test_media_play_executes_when_lifecycle_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_config()
+    config.media_lifecycle_enabled = False
+    server.STATE.config = config
+    server.STATE.tools = [{"type": "function", "function": {"name": "media_player"}}]
+
+    calls = [_media_play_call(), {"choices": [{"message": {"content": "done"}}]}]
+    executed: list[str] = []
+
+    async def fake_call_qwen(messages, **kwargs):
+        return calls.pop(0)
+
+    async def fake_execute_tool(function_name: str, arguments_json: str):
+        executed.append(function_name)
+        return {"ok": True}
+
+    monkeypatch.setattr(server, "call_qwen", fake_call_qwen)
+    monkeypatch.setattr(server, "execute_tool", fake_execute_tool)
+
+    result = await server.run_tool_loop("播放 /x.mp4")
+
+    # With the lifecycle off, the guard is inert and play runs as before.
+    assert result.used_any_tool is True
+    assert executed == ["media_player"]
 
 
 @pytest.mark.asyncio
@@ -787,6 +916,319 @@ async def test_delegation_disabled_executes_tool_inside_router(monkeypatch: pyte
     assert executed == [("custom_tool", '{"x":1}')]
     assert result.delegated_tool_calls == []
     assert result.used_any_tool is True
+
+
+@pytest.mark.asyncio
+async def test_media_lifecycle_basic_passthrough_forwards_without_qwen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_temp_config(tmp_path)
+    config.media_lifecycle_enabled = True
+    config.media_lifecycle_basic_passthrough = True
+    server.STATE.config = config
+    server.STATE.tools = [tool_definition("custom_tool")]
+    server.STATE.tools_basic = [tool_definition("media_player")]
+    server.STATE.tools_full = [tool_definition("media_player")]
+    logs = []
+    qwen_calls = 0
+
+    async def fail_call_qwen(*args, **kwargs):
+        nonlocal qwen_calls
+        qwen_calls += 1
+        raise AssertionError("basic passthrough should not call Qwen")
+
+    async def fake_proxy_upstream(*args, **kwargs):
+        return upstream_streaming_completion(
+            "upstream basic",
+            out_timing=kwargs.get("out_timing"),
+            on_stream_end=kwargs.get("on_stream_end"),
+        )
+
+    monkeypatch.setattr(server, "call_qwen", fail_call_qwen)
+    monkeypatch.setattr(server, "proxy_upstream", fake_proxy_upstream)
+    monkeypatch.setattr(server, "log_request", lambda **kwargs: logs.append(kwargs))
+
+    response = await asgi_request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"x-openclaw-session-key": "media-basic-pass"},
+        json={"messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "upstream basic"
+    assert logs[-1]["status"] == "media_basic_passthrough"
+    assert qwen_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_media_lifecycle_full_mode_routes_through_qwen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_temp_config(tmp_path)
+    config.media_lifecycle_enabled = True
+    config.media_lifecycle_basic_passthrough = True
+    server.STATE.config = config
+    server.STATE.tools = [tool_definition("media_player")]
+    server.STATE.tools_basic = [tool_definition("media_player")]
+    server.STATE.tools_full = [tool_definition("media_player")]
+    qwen_calls = 0
+
+    async def fake_prefill(mode: str) -> None:
+        return None
+
+    async def fake_call_qwen(*args, **kwargs):
+        nonlocal qwen_calls
+        qwen_calls += 1
+        return {"choices": [{"message": {"content": "router cannot handle"}}]}
+
+    async def fake_proxy_upstream(*args, **kwargs):
+        return upstream_streaming_completion(
+            "upstream full",
+            out_timing=kwargs.get("out_timing"),
+            on_stream_end=kwargs.get("on_stream_end"),
+        )
+
+    monkeypatch.setattr(server, "_prefill_media_lifecycle", fake_prefill)
+    monkeypatch.setattr(server, "call_qwen", fake_call_qwen)
+    monkeypatch.setattr(server, "proxy_upstream", fake_proxy_upstream)
+    monkeypatch.setattr(server, "log_request", lambda **kwargs: None)
+
+    response = await asgi_request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"x-openclaw-session-key": "media-full-route"},
+        json={
+            "messages": [
+                {"role": "user", "content": "play a movie"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        qwen_tool_call(
+                            "media_player",
+                            call_id="call_play",
+                            arguments='{"action":"play"}',
+                        )
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_play",
+                    "name": "media_player",
+                    "content": '{"status":"success"}',
+                },
+                {"role": "user", "content": "pause"},
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "upstream full"
+    assert server.media_lifecycle.current_mode("media-full-route") == "full"
+    assert qwen_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_media_lifecycle_basic_passthrough_disabled_routes_through_qwen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_temp_config(tmp_path)
+    config.media_lifecycle_enabled = True
+    config.media_lifecycle_basic_passthrough = False
+    server.STATE.config = config
+    server.STATE.tools = [tool_definition("custom_tool")]
+    server.STATE.tools_basic = [tool_definition("media_player")]
+    server.STATE.tools_full = [tool_definition("media_player")]
+    qwen_calls = 0
+
+    async def fake_call_qwen(*args, **kwargs):
+        nonlocal qwen_calls
+        qwen_calls += 1
+        return {"choices": [{"message": {"content": "router cannot handle"}}]}
+
+    async def fake_proxy_upstream(*args, **kwargs):
+        return upstream_streaming_completion(
+            "upstream disabled",
+            out_timing=kwargs.get("out_timing"),
+            on_stream_end=kwargs.get("on_stream_end"),
+        )
+
+    monkeypatch.setattr(server, "call_qwen", fake_call_qwen)
+    monkeypatch.setattr(server, "proxy_upstream", fake_proxy_upstream)
+    monkeypatch.setattr(server, "log_request", lambda **kwargs: None)
+
+    response = await asgi_request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"x-openclaw-session-key": "media-basic-disabled"},
+        json={"messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "upstream disabled"
+    assert server.media_lifecycle.current_mode("media-basic-disabled") == "basic"
+    assert qwen_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_media_lifecycle_switches_to_full_tools_and_forces_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_temp_config(tmp_path)
+    config.media_lifecycle_enabled = True
+    config.media_lifecycle_tool = "media_player"
+    config.media_lifecycle_full_forced_controls = True
+    server.STATE.config = config
+    server.STATE.tools = [tool_definition("custom_tool")]
+    server.STATE.tools_basic = [tool_definition("media_player")]
+    server.STATE.tools_full = [tool_definition("media_player")]
+    prefilled_modes: list[str] = []
+    logs = []
+
+    async def fake_prefill(mode: str) -> None:
+        prefilled_modes.append(mode)
+
+    async def fail_call_qwen(*args, **kwargs):
+        raise AssertionError("forced delegated media control should not call Qwen")
+
+    monkeypatch.setattr(server, "_prefill_media_lifecycle", fake_prefill)
+    monkeypatch.setattr(server, "call_qwen", fail_call_qwen)
+    monkeypatch.setattr(server, "log_request", lambda **kwargs: logs.append(kwargs))
+
+    response = await asgi_request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"x-openclaw-session-key": "media-forced"},
+        json={
+            "messages": [
+                {"role": "user", "content": "播放电影"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        qwen_tool_call(
+                            "media_player",
+                            call_id="call_play",
+                            arguments='{"action":"play"}',
+                        )
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_play",
+                    "name": "media_player",
+                    "content": '{"status":"success"}',
+                },
+                {"role": "user", "content": "暂停一下"},
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    tool_call = response.json()["choices"][0]["message"]["tool_calls"][0]
+    assert tool_call["function"]["name"] == "media_player"
+    assert json.loads(tool_call["function"]["arguments"]) == {"action": "pause"}
+    assert server.media_lifecycle.current_mode("media-forced") == "full"
+    assert prefilled_modes == ["full"]
+    assert server._SESSION_PENDING_DELEGATED_TOOL_IDS["media-forced"] == {
+        "call_media_forced_control_pause"
+    }
+    assert logs[-1]["status"] == "delegated_tool_call"
+
+
+@pytest.mark.asyncio
+async def test_media_lifecycle_delegated_continuation_observed_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_temp_config(tmp_path)
+    config.media_lifecycle_enabled = True
+    config.media_lifecycle_tool = "media_player"
+    server.STATE.config = config
+    server.STATE.tools = [tool_definition("media_player")]
+    server.STATE.tools_basic = [tool_definition("media_player")]
+    server.STATE.tools_full = [tool_definition("media_player")]
+    server._SESSION_PENDING_DELEGATED_TOOL_IDS["media-close"] = {"call_close"}
+    server._QWEN_SAVED_CONTEXTS["media-close"] = [{"role": "assistant", "content": "old"}]
+    server.media_lifecycle.observe_incoming(
+        "media-close",
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    qwen_tool_call(
+                        "media_player",
+                        call_id="call_play",
+                        arguments='{"action":"play"}',
+                    )
+                ],
+            }
+        ],
+    )
+    observe_fr_calls = 0
+
+    async def fake_prefill(mode: str) -> None:
+        return None
+
+    async def fake_call_qwen(messages, tools=None):
+        assert messages[-1]["role"] == "tool"
+        assert messages[-1]["tool_call_id"] == "call_close"
+        return {"choices": [{"message": {"content": "已关闭"}}]}
+
+    async def fake_completion_check(messages, out_llm_calls=None):
+        return True
+
+    def fake_observe_fr_result(session_key, result):
+        nonlocal observe_fr_calls
+        observe_fr_calls += 1
+        return server.media_lifecycle.Transition()
+
+    monkeypatch.setattr(server, "_prefill_media_lifecycle", fake_prefill)
+    monkeypatch.setattr(server, "call_qwen", fake_call_qwen)
+    monkeypatch.setattr(server, "call_qwen_completion_check", fake_completion_check)
+    monkeypatch.setattr(server.media_lifecycle, "observe_fr_result", fake_observe_fr_result)
+    monkeypatch.setattr(server, "log_request", lambda **kwargs: None)
+
+    response = await asgi_request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"x-openclaw-session-key": "media-close"},
+        json={
+            "messages": [
+                {"role": "user", "content": "关闭播放器"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        qwen_tool_call(
+                            "media_player",
+                            call_id="call_close",
+                            arguments='{"action":"close"}',
+                        )
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_close",
+                    "name": "media_player",
+                    "content": '{"status":"success"}',
+                },
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "已关闭"
+    assert observe_fr_calls == 0
+    assert server.media_lifecycle.current_mode("media-close") == "basic"
+    assert "media-close" not in server._QWEN_SAVED_CONTEXTS
+    assert "media-close" not in server._SESSION_PENDING_DELEGATED_TOOL_IDS
 
 
 @pytest.mark.asyncio

@@ -153,6 +153,9 @@ def test_load_config_defaults_completion_check_mode(tmp_path: Path) -> None:
     assert config.fr_completion_check_mode == "permissive"
     assert config.fr_completion_check_always_true is False
     assert config.fr_context_history is True
+    assert config.media_lifecycle_enabled is False
+    assert config.media_lifecycle_tool == "media_player"
+    assert config.media_lifecycle_basic_passthrough is True
 
 
 def test_load_config_accepts_completion_check_always_true(tmp_path: Path) -> None:
@@ -262,3 +265,47 @@ def test_load_config_accepts_delegation_tool_subset(tmp_path: Path) -> None:
 
     assert config.delegate_to_openclaw is True
     assert config.delegate_tools == ["alpha", "beta"]
+
+
+def test_load_config_accepts_media_lifecycle_object(tmp_path: Path) -> None:
+    payload = valid_config_payload()
+    payload["media_lifecycle"] = {
+        "enabled": True,
+        "tool": "vlc_control",
+        "basic_functions_file": "functions.media.basic.jsonl",
+        "full_functions_file": "functions.media.full.jsonl",
+        "full_forced_controls": True,
+        "prefill_timeout_s": 1.5,
+    }
+    config_path = tmp_path / "config.json"
+    write_json(config_path, payload)
+
+    config = load_config(config_path)
+
+    assert config.media_lifecycle_enabled is True
+    assert config.media_lifecycle_tool == "vlc_control"
+    assert config.media_lifecycle_basic_functions_path == tmp_path / "functions.media.basic.jsonl"
+    assert config.media_lifecycle_full_functions_path == tmp_path / "functions.media.full.jsonl"
+    assert config.media_lifecycle_full_forced_controls is True
+    assert config.media_lifecycle_basic_passthrough is True
+    assert config.media_lifecycle_prefill_timeout_s == 1.5
+
+
+@pytest.mark.parametrize("basic_passthrough", [{"enabled": False}, False])
+def test_load_config_accepts_media_lifecycle_basic_passthrough_disabled(
+    tmp_path: Path,
+    basic_passthrough,
+) -> None:
+    payload = valid_config_payload()
+    payload["media_lifecycle"] = {
+        "enabled": True,
+        "basic_functions_file": "functions.media.basic.jsonl",
+        "basic_passthrough": basic_passthrough,
+    }
+    config_path = tmp_path / "config.json"
+    write_json(config_path, payload)
+
+    config = load_config(config_path)
+
+    assert config.media_lifecycle_enabled is True
+    assert config.media_lifecycle_basic_passthrough is False

@@ -43,6 +43,7 @@
 | `fr_context_history` | object | `{"enabled": true}` | Preserve router model context across requests |
 | `fr_context_preserve` | object | `{"enabled": false}` | Never clear saved context automatically |
 | `delegate_tools_to_openclaw` | bool or object | `{"enabled": true}` | Delegate router-selected tool calls back to OpenClaw so OpenClaw executes and persists real tool-call history |
+| `media_lifecycle` | object | `{"enabled": false, "tool": "media_player", "basic_passthrough": true}` | Optional media-player open/closed state machine with basic/full tool sets |
 | `debug_logging` | object | `{"enabled": false}` | Enable detailed transcript-style debug logs |
 
 ### fr_completion_check
@@ -77,6 +78,40 @@ Accepted forms:
 - Set `false` or `{"enabled": false}`: disable delegation and execute tools inside Function Router as before.
 
 Non-tool-capable OpenAI clients should set `delegate_tools_to_openclaw` to `false`, because they cannot execute the returned `assistant.tool_calls`.
+
+### media_lifecycle
+
+`media_lifecycle` is disabled by default. When enabled, Function Router tracks one configured media tool per session and switches the routing model between:
+
+- `basic`: player is closed; load `basic_functions_file`, typically only `action=play`
+- `full`: player is open; load `full_functions_file` when provided, otherwise fall back to `functions_file`
+
+Example:
+
+```json
+{
+  "media_lifecycle": {
+    "enabled": true,
+    "tool": "media_player",
+    "basic_functions_file": "functions.media.basic.jsonl",
+    "full_functions_file": "functions.media.full.jsonl",
+    "full_forced_controls": false,
+    "basic_passthrough": {
+      "enabled": true
+    },
+    "prefill_timeout_s": 5.0
+  }
+}
+```
+
+- `tool` names the media tool whose `action` field drives lifecycle transitions.
+- `basic_functions_file` is required when `enabled` is true.
+- `full_functions_file` is optional; omit it to use the normal `functions_file` in full mode.
+- `full_forced_controls` enables exact-whitelist media controls such as `暂停一下` and `关闭浏览器` to return a deterministic media tool call while the player is open.
+- `basic_passthrough` defaults to `true`; while no player is open, Function Router forwards requests straight upstream without invoking the routing model. The router engages once a player is open. Set `false` or `{"enabled": false}` to route basic-mode requests through the routing model.
+- `prefill_timeout_s` bounds the best-effort routing-model warmup after basic/full mode switches.
+
+The state machine observes structured `assistant.tool_calls`, exec-wrapper commands, MiniMax inline tool-call blocks, and delegated OpenClaw tool-result continuations. A successful `play` moves the session to `full`; a failed play result rolls back to `basic`; `close` immediately returns to `basic` and clears Function Router saved context plus pending delegated tool IDs for that session.
 
 ### fr_context_history
 
@@ -171,6 +206,17 @@ For upstream handoff, Function Router logs only the FR-managed pending context, 
   },
   "delegate_tools_to_openclaw": {
     "enabled": true
+  },
+  "media_lifecycle": {
+    "enabled": false,
+    "tool": "media_player",
+    "basic_functions_file": "functions.media.basic.jsonl",
+    "full_functions_file": "functions.media.full.jsonl",
+    "full_forced_controls": false,
+    "basic_passthrough": {
+      "enabled": true
+    },
+    "prefill_timeout_s": 5.0
   },
   "debug_logging": {
     "enabled": false
